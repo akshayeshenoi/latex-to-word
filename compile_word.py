@@ -41,6 +41,11 @@ REL = "http://schemas.openxmlformats.org/package/2006/relationships"
 CONTENT = "http://schemas.openxmlformats.org/package/2006/content-types"
 BIB_MARK = "WORDCOMPILERBIBLIOGRAPHY"
 APP_MARK = "WORDCOMPILERAPPENDIX"
+NARRATIVE = "word-narrative-citation"
+FRONT = ("title", "authors", "affiliations", "abstract")
+NUMBERED = ("section", "subsection", "subsubsection", "appendix")
+ROLES = (*FRONT, *NUMBERED, "references")
+TOKEN = re.compile(r"\{\{\s*([a-z]+)\s*(?::\s*([1Aa])\s*)?\}\}")
 XML_PARSER = ET.XMLParser(resolve_entities=False, no_network=True)
 
 
@@ -326,20 +331,109 @@ def read_template(path):
     require(sect is not None, "Template has no page settings")
     size, margins = sect.find("w:pgSz", NS), sect.find("w:pgMar", NS)
     width = int(size.get(q("w"))) - int(margins.get(q("left"))) - int(margins.get(q("right")))
-    return {"parts": parts, "props": prefs, "settings": settings, "style": style.get("id"), "locale": style.get("locale", "en-US"), "doc": doc, "width": width}
+    return {"parts": parts, "props": prefs, "settings": settings, "style": style.get("id"), "locale": style.get("locale", "en-US"), "doc": doc, "width": width, "layout": read_layout(doc)}
 
 
-def transform_ast(ast):
+def read_layout(doc):
+    """Read the layout from the template's placeholder paragraphs.
+
+    A paragraph containing one role placeholder ({{title}}, {{section}}, ...) defines where
+    that element goes and gives it the paragraph's style and paragraph formatting. Its other
+    text frames the content; {{n}}, {{n:1}}, {{n:A}} or {{n:a}} stands for the section number.
+    Front-matter paragraphs without placeholders, before the first body placeholder, are
+    copied verbatim. All other template text is sample content and is ignored.
+    """
+    roles, front, in_front = {}, [], True
+    for p in doc.findall("w:body/w:p", NS):
+        value = "".join(p.xpath(".//w:t/text()", namespaces=NS))
+        tokens = TOKEN.findall(value)
+        require(value.count("{{") == len(tokens), f"Malformed template placeholder in: {value!r}")
+        if not tokens:
+            if in_front and value.strip():
+                front.append(("literal", p))
+            continue
+        names = [name for name, _ in tokens if name != "n"]
+        require(len(names) == 1, f"A template layout paragraph needs exactly one placeholder besides {{{{n}}}}: {value!r}")
+        role = names[0]
+        require(role in ROLES, f"Unknown template placeholder {{{{{role}}}}}; use one of: " + ", ".join(ROLES))
+        require(role not in roles, f"Duplicate template placeholder {{{{{role}}}}}")
+        formats = [fmt for name, fmt in tokens if name == "n"]
+        require(len(formats) <= 1 and (not formats or role in NUMBERED), f"{{{{n}}}} may appear once, in a section or appendix placeholder: {value!r}")
+        ppr = p.find("w:pPr", NS)
+        roles[role] = {"role": role, "pattern": value, "format": (formats[0] or ("A" if role == "appendix" else "1")) if formats else None,
+                       "ppr": deepcopy(ppr) if ppr is not None else None}
+        if role in FRONT:
+            require(in_front, f"{{{{{role}}}}} must come before the section placeholders")
+            front.append(("role", role))
+        else:
+            in_front = False
+    require(roles, "Template has no layout placeholders; add at least {{section}} and {{references}} (see README)")
+    return {"roles": roles, "front": front}
+
+
+def format_number(value, fmt):
+    if fmt == "1":
+        return str(value)
+    require(value <= 26, "More than 26 lettered sections are unsupported")
+    return chr(ord("A" if fmt == "A" else "a") + value - 1)
+
+
+def placed(layout, role, content, ident, placements, number=None, aliases=None):
+    """A paragraph for a template role: its pattern filled with content (and number, if shown).
+
+    It carries a short bookmark of its own (Pandoc shortens long ones), which links to the
+    source identifier are redirected to.
+    """
+    spec = layout["roles"].get(role)
+    require(spec is not None, f"The manuscript has content for {{{{{role}}}}}, but the template has no such placeholder")
+    inlines = []
+    if spec["format"] and number is None:
+        inlines = list(content)
+    else:
+        for piece in re.split(r"(\{\{[^{}]*\}\})", spec["pattern"]):
+            match = TOKEN.fullmatch(piece)
+            if match:
+                inlines.extend([string(number)] if match[1] == "n" else content)
+            elif piece:
+                inlines.append(string(piece))
+    mark = f"word-placed-{len(placements) + 1}"
+    if ident and aliases is not None:
+        require(ident not in aliases, f"Duplicate identifier: {ident}")
+        aliases[ident] = mark
+    placements[mark] = spec
+    return {"t": "Div", "c": [[mark, [], []], [{"t": "Para", "c": inlines}]]}
+
+
+def transform_ast(ast, layout):
+    """Arrange front matter and headings according to the template layout.
+
+    Returns the placed paragraphs by bookmark name, so their template formatting can be applied
+    after Pandoc. Sections are counted as in a LaTeX article (lettered after \\appendix); a
+    heading shows its number, and \\ref to it resolves, only if its placeholder has {{n}}.
+    """
     meta, blocks = ast["meta"], ast["blocks"]
-    front = []
-    if "title" in meta:
-        front.append({"t": "Header", "c": [1, ["manuscript-title", ["unnumbered"], []], meta["title"]["c"]]})
-        front.append(header("Original Paper", identifier="article-type"))
-    for author in meta.get("author", {"c": []})["c"]:
-        front.append({"t": "Para", "c": author["c"]})
-    front.extend(meta.get("author-affiliations", {"c": []})["c"])
-    if "abstract" in meta:
-        front.extend([header("Abstract", identifier="abstract"), *meta["abstract"]["c"]])
+    roles, placements, aliases, front = layout["roles"], {}, {}, []
+    present = {"title": "title" in meta, "authors": bool(meta.get("author", {"c": []})["c"]),
+               "affiliations": bool(meta.get("author-affiliations", {"c": []})["c"]), "abstract": "abstract" in meta}
+    for role, has in present.items():
+        require(not has or role in roles, f"The manuscript has content for {{{{{role}}}}}, but the template has no such placeholder")
+    for kind, item in layout["front"]:
+        if kind == "literal":
+            paragraph = deepcopy(item)
+            for extra in paragraph.xpath(".//w:bookmarkStart | .//w:bookmarkEnd | .//w:commentRangeStart | .//w:commentRangeEnd | .//w:commentReference/..", namespaces=NS):
+                extra.getparent().remove(extra)
+            front.append({"t": "RawBlock", "c": ["openxml", ET.tostring(paragraph, encoding="unicode")]})
+        elif item == "title" and present["title"]:
+            front.append(placed(layout, "title", meta["title"]["c"], "", placements))
+        elif item == "authors":
+            for author in meta.get("author", {"c": []})["c"]:
+                front.append(placed(layout, "authors", author["c"], "", placements))
+        elif item == "affiliations":
+            for block in meta.get("author-affiliations", {"c": []})["c"]:
+                require(block["t"] in ("Para", "Plain"), "Unsupported affiliation content")
+                front.append(placed(layout, "affiliations", block["c"], "", placements))
+        elif item == "abstract" and present["abstract"]:
+            front.extend([placed(layout, "abstract", [string("Abstract")], "", placements), *meta["abstract"]["c"]])
     # Flatten LLNCS credits without changing the declaration text.
     flat = []
     for b in blocks:
@@ -350,31 +444,37 @@ def transform_ast(ast):
             flat.extend(b["c"][1])
         else:
             flat.append(b)
-    labels, result, appendix, appnum, bib_count = {}, [], False, 0, 0
+    labels, result, appendix, bib_count = {}, [], False, 0
+    counters = [0, 0, 0]
     for b in flat:
         if b["t"] == "Header":
             c = b["c"]
             title = text(c[2])
             if title == APP_MARK:
                 appendix = True
+                counters = [0, 0, 0]
                 continue
             if title == BIB_MARK:
                 bib_count += 1
-                result.extend([header("References", identifier="references"), {"t": "Div", "c": [["refs", [], []], []]}])
+                result.extend([placed(layout, "references", [string("References")], "", placements), {"t": "Div", "c": [["refs", [], []], []]}])
                 continue
-            if appendix and c[0] == 1:
-                require(appnum < 26, "More than 26 appendices are unsupported")
-                letter = chr(ord("A") + appnum)
-                appnum += 1
-                labels[c[1][0]] = letter
-                c[2].insert(0, string(f"Appendix {letter}. "))
-            if c[0] == 4:
+            if c[0] >= 4:
                 # Carry a marker so the next body paragraph can become run-in.
                 b = {"t": "Div", "c": [[c[1][0], ["word-run-in"], []], [{"t": "Para", "c": [{"t": "Strong", "c": c[2]}]}]]}
             else:
-                c[0] += 1
+                level = c[0] - 1
+                role = "appendix" if appendix and level == 0 else ("section", "subsection", "subsubsection")[level]
+                number = None
                 if "unnumbered" not in c[1][1]:
-                    c[1][1].append("unnumbered")
+                    counters[level] += 1
+                    counters[level + 1:] = [0] * (2 - level)
+                    top = roles.get("appendix" if appendix else "section", {}).get("format") or ("A" if appendix else "1")
+                    number = ".".join([format_number(counters[0], top), *map(str, counters[1:level + 1])])
+                    if not roles.get(role, {}).get("format"):
+                        number = None
+                    elif c[1][0]:
+                        labels[c[1][0]] = number
+                b = placed(layout, role, c[2], c[1][0], placements, number, aliases)
         result.append(b)
     require(bib_count == 1, "Expected exactly one \\bibliography command")
     ast["meta"] = {}
@@ -406,6 +506,8 @@ def transform_ast(ast):
             label = target[0][1:]
             require(label in labels, f"Unresolved cross-reference: {label}")
             link["c"][1] = [string(labels[label])]
+        if target[0].startswith("#") and target[0][1:] in aliases:
+            link["c"][2] = ["#" + aliases[target[0][1:]], target[1]]
     # Merge the heading into the following paragraph where possible.
     bs, merged = ast["blocks"], []
     i = 0
@@ -417,7 +519,7 @@ def transform_ast(ast):
         merged.append(b)
         i += 1
     ast["blocks"] = merged
-    return counts
+    return placements
 
 
 def check_ast(ast):
@@ -427,8 +529,12 @@ def check_ast(ast):
     def visit(x):
         if isinstance(x, dict):
             if x.get("t") == "Cite":
-                for cite in x["c"][0]:
-                    require(cite["citationMode"]["t"] == "NormalCitation" and not cite["citationPrefix"] and not cite["citationSuffix"], "This compiler supports plain \\cite{key} and grouped citations; citation locators/affixes are not yet supported")
+                items = x["c"][0]
+                for cite in items:
+                    require(not cite["citationPrefix"] and not cite["citationSuffix"], "Citation locators/affixes are not yet supported")
+                    mode = cite["citationMode"]["t"]
+                    require(mode == "NormalCitation" or (mode == "AuthorInText" and len(items) == 1),
+                            "This compiler supports \\cite/\\citep with one or more keys and \\citet with exactly one key")
                 return
             if x.get("t") in ("RawBlock", "RawInline") and x["c"][0] == "latex":
                 raw = x["c"][1].strip()
@@ -444,11 +550,18 @@ def check_ast(ast):
     return ignored
 
 
-def collect_assets(ast, root, tracked):
+def graphics_paths(latex):
+    """Directories from \\graphicspath{{dir/}...}, in declaration order; the last declaration wins, as in TeX."""
+    declarations = re.findall(r"\\graphicspath\s*\{((?:\s*\{[^{}]*\})*)\s*\}", latex)
+    return re.findall(r"\{([^{}]*)\}", declarations[-1]) if declarations else []
+
+
+def collect_assets(ast, root, tracked, search=()):
     assets = {}
     for image in nodes(ast, "Image"):
         name = image["c"][2][0]
-        path = (root / name).resolve()
+        candidates = [(root / name).resolve(), *((root / folder / name).resolve() for folder in search)]
+        path = next((p for p in candidates if p.is_file()), candidates[0])
         require(path.is_file(), f"Missing figure: {path}")
         require(path.suffix.lower() in (".pdf", ".png", ".jpg", ".jpeg"), f"Unsupported figure format: {path}")
         tracked[path] = digest(path)
@@ -495,6 +608,43 @@ def raw_runs(runs):
     return {"t": "RawInline", "c": ["openxml", "".join(ET.tostring(r, encoding="unicode") for r in runs)]}
 
 
+def mark_narrative(ast):
+    """Pair each in-text citation with an author-suppressed copy before citeproc renders both."""
+    def visit(x):
+        if isinstance(x, dict):
+            for value in x.values():
+                visit(value)
+        elif isinstance(x, list):
+            for i, value in enumerate(x):
+                if isinstance(value, dict) and value.get("t") == "Cite" and value["c"][0][0]["citationMode"]["t"] == "AuthorInText":
+                    suppressed = deepcopy(value)
+                    suppressed["c"][0][0]["citationMode"] = {"t": "SuppressAuthor"}
+                    x[i] = {"t": "Span", "c": [["", [NARRATIVE], []], [value, suppressed]]}
+                else:
+                    visit(value)
+    visit(ast)
+
+
+def author_text(item):
+    """Short author form for in-text citations when the style renders none (numeric styles)."""
+    names = item.get("author") or item.get("editor") or []
+    names = [n.get("family") or n.get("literal") for n in names]
+    require(names and all(names), f"No author names for in-text citation {item.get('citation-key')}")
+    return names[0] if len(names) == 1 else f"{names[0]} and {names[1]}" if len(names) == 2 else f"{names[0]} et al."
+
+
+def split_narrative(ast, resolved):
+    """Render an in-text citation as plain author text followed by a live, author-suppressed field."""
+    for span in list(nodes(ast, "Span")):
+        if NARRATIVE not in span["c"][0][1]:
+            continue
+        full, suppressed = span["c"][1]
+        whole, tail = text(full["c"][1]).strip(), text(suppressed["c"][1]).strip()
+        require(tail and whole.endswith(tail), f"Cannot separate author from in-text citation: {whole!r}")
+        author = whole[:-len(tail)].rstrip() or author_text(resolved[suppressed["c"][0][0]["citationId"]]["itemData"])
+        span["c"] = [["", [], []], [string(author), {"t": "Space"}, suppressed]]
+
+
 def embed_citations(ast, resolved):
     citations = []
     for cite in list(nodes(ast, "Cite")):
@@ -505,6 +655,8 @@ def embed_citations(ast, resolved):
             metadata = deepcopy(ref["itemData"])
             metadata["id"] = ref["uri"]
             citation_items.append({"id": ref["uri"], "uris": [ref["uri"]], "itemData": metadata})
+            if item["citationMode"]["t"] == "SuppressAuthor":
+                citation_items[-1]["suppress-author"] = True
         display = text(visible)
         payload = {"citationID": uuid.uuid4().hex[:12], "properties": {"formattedCitation": display, "plainCitation": display, "noteIndex": 0}, "citationItems": citation_items, "schema": "https://github.com/citation-style-language/schema/raw/master/csl-citation.json"}
         instruction = " ADDIN ZOTERO_ITEM CSL_CITATION " + json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + " "
@@ -522,10 +674,60 @@ def replace_child(parent, tag, source):
         parent.insert(0, deepcopy(source))
 
 
-def finish_docx(path, template):
+def numbered_styles(styles):
+    """Paragraph styles that carry Word list numbering, directly or through basedOn."""
+    by_id = {s.get(q("styleId")): s for s in styles.findall("w:style", NS)}
+    def numbered(style_id, seen=()):
+        style = by_id.get(style_id)
+        if style is None or style_id in seen:
+            return False
+        if style.find("w:pPr/w:numPr", NS) is not None:
+            return True
+        based = style.find("w:basedOn", NS)
+        return based is not None and numbered(based.get(q("val")), (*seen, style_id))
+    return {style_id for style_id in by_id if numbered(style_id)}
+
+
+def apply_placements(doc, placements, template):
+    """Give each placed paragraph its template placeholder's paragraph formatting."""
+    numbered = numbered_styles(parse(template["parts"]["word/styles.xml"]))
+    order = [q(n) for n in ("pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr", "widowControl")]
+    found = set()
+    for start in doc.findall(".//w:bookmarkStart", NS):
+        spec = placements.get(start.get(q("name")))
+        if spec is None:
+            continue
+        paragraph = start.getnext()
+        require(paragraph is not None and paragraph.tag == q("p"), f"Placed paragraph not found: {start.get(q('name'))}")
+        found.add(start.get(q("name")))
+        old = paragraph.find("w:pPr", NS)
+        if old is not None:
+            paragraph.remove(old)
+        if spec["ppr"] is None:
+            continue
+        ppr = deepcopy(spec["ppr"])
+        for stale in ppr.findall("w:sectPr", NS) + ppr.findall("w:pPrChange", NS):
+            ppr.remove(stale)
+        # Pandoc does not carry the template's list definitions; numbers come from {{n}} instead.
+        numpr = ppr.find("w:numPr", NS)
+        style = ppr.find("w:pStyle", NS)
+        if numpr is not None or (style is not None and style.get(q("val")) in numbered):
+            if numpr is None:
+                numpr = ET.Element(q("numPr"))
+                before = [e for e in ppr if e.tag in order]
+                ppr.insert(ppr.index(before[-1]) + 1 if before else 0, numpr)
+            for item in list(numpr):
+                numpr.remove(item)
+            ET.SubElement(numpr, q("numId")).set(q("val"), "0")
+        paragraph.insert(0, ppr)
+    require(found == set(placements), "Placed paragraphs missing after conversion: " + ", ".join(sorted(set(placements) - found)))
+
+
+def finish_docx(path, template, placements):
     with ZipFile(path) as z:
         parts = {name: z.read(name) for name in z.namelist()}
     doc = parse(parts["word/document.xml"])
+    template_styles = {s.get(q("styleId")) for s in parse(template["parts"]["word/styles.xml"]).findall("w:style", NS)}
     # Restore exact template style definitions, while retaining writer-generated styles.
     styles = parse(parts["word/styles.xml"])
     original_styles = parse(template["parts"]["word/styles.xml"])
@@ -542,18 +744,20 @@ def finish_docx(path, template):
     for name, data in template["parts"].items():
         if name.startswith("word/theme/"):
             parts[name] = data
-    # Keep the author/affiliation page separate from the abstract.
-    for paragraph in doc.xpath(".//w:p[.//w:bookmarkStart[@w:name='abstract']] | "
-                               ".//w:bookmarkStart[@w:name='abstract']/following-sibling::w:p[1]", namespaces=NS):
-        child(child(paragraph, "pPr"), "pageBreakBefore", val="1")
     # Body paragraphs in the target use Normal directly, not Pandoc's extra spacing styles.
+    # Templates without Pandoc's caption styles use Word's own Caption style.
+    caption = "Caption" if "Caption" in template_styles else None
     for style in doc.findall(".//w:pPr/w:pStyle", NS):
-        if style.get(q("val")) in ("BodyText", "FirstParagraph", "Compact", "Author"):
+        value = style.get(q("val"))
+        if value in ("BodyText", "FirstParagraph", "Compact", "Author"):
             style.set(q("val"), "Normal")
+        elif caption and value in ("TableCaption", "ImageCaption") and value not in template_styles:
+            style.set(q("val"), caption)
         if style.get(q("val")) == "SourceCode":
             # The template inherits justified Normal; literal prompt lines must not stretch.
             child(style.getparent(), "jc", val="left")
             child(style.getparent(), "wordWrap", val="on")
+    apply_placements(doc, placements, template)
     sample_tables = template["doc"].findall(".//w:tbl", NS)
     generic_table = next((s for s in styles if s.get(q("styleId")) == "JMIRTable"), None)
     for tbl in doc.findall(".//w:tbl", NS):
@@ -748,15 +952,16 @@ def compile_document(args):
     if bib_path.is_file():
         tracked[bib_path] = digest(bib_path)
     latex, affiliations = extract_affiliations(expand_source(source, tracked))
+    search = graphics_paths(latex)
     latex = preprocess(latex)
     ast = json.loads(run_pandoc(str(binary), ["-f", "latex", "-t", "json"], data=latex, cwd=source.parent))
     if affiliations:
         affiliation_ast = json.loads(run_pandoc(str(binary), ["-f", "latex", "-t", "json"],
                                                data=preprocess(affiliations), cwd=source.parent))
         ast["meta"]["author-affiliations"] = {"t": "MetaBlocks", "c": affiliation_ast["blocks"]}
-    transform_ast(ast)
+    placements = transform_ast(ast, template["layout"])
     ignored = check_ast(ast)
-    assets = collect_assets(ast, source.parent, tracked)
+    assets = collect_assets(ast, source.parent, tracked, search)
     citations = list(nodes(ast, "Cite"))
     keys = {c["citationId"] for cite in citations for c in cite["c"][0]}
     require(keys, "No citations found in manuscript")
@@ -776,11 +981,13 @@ def compile_document(args):
         refs = work / "references.json"
         refs.write_text(json.dumps([r["itemData"] for r in resolved.values()], ensure_ascii=False))
         ast["meta"]["lang"] = {"t": "MetaString", "c": template["locale"]}
+        mark_narrative(ast)
         rendered = json.loads(run_pandoc(str(binary), ["-f", "json", "-t", "json", "--citeproc", f"--csl={csl}", f"--bibliography={refs}"], data=json.dumps(ast), cwd=source.parent))
+        split_narrative(rendered, resolved)
         report["citations"] = embed_citations(rendered, resolved)
         docx = work / "manuscript.docx"
         run_pandoc(str(binary), ["-f", "json", "-t", "docx", f"--reference-doc={template_path}", "--syntax-highlighting=none", "-o", str(docx)], data=json.dumps(rendered), cwd=source.parent)
-        finish_docx(docx, template)
+        finish_docx(docx, template, placements)
         report["validation"] = validate_docx(docx, expected, resolved, template)
         for path, before in tracked.items():
             require(digest(path) == before, f"Input changed during build: {path}; output not published")

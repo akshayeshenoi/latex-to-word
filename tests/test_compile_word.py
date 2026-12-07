@@ -27,13 +27,47 @@ def reference(key):
                          "container-title": "Test Journal", "volume": "1", "page": "1-2"}}
 
 
+def layout_template(path, paragraphs):
+    """Copy the bundled template, replacing its body with (style, text) paragraphs."""
+    with ZipFile(c.HERE / "templates" / "JMIR.docx") as z:
+        parts = {name: z.read(name) for name in z.namelist()}
+    doc = c.parse(parts["word/document.xml"])
+    body = doc.find("w:body", c.NS)
+    for element in list(body)[:-1]:
+        body.remove(element)
+    for style, value in paragraphs:
+        p = c.ET.Element(c.q("p"))
+        if style:
+            c.child(c.child(p, "pPr"), "pStyle", val=style)
+        c.child(c.child(p, "r"), "t").text = value
+        body.insert(len(body) - 1, p)
+    parts["word/document.xml"] = c.xml(doc)
+    with ZipFile(path, "w") as z:
+        for name, data in parts.items():
+            z.writestr(name, data)
+    return path
+
+
+ARTICLE = [("Title", "{{title}}"), (None, "{{authors}}"), ("Heading1", "{{abstract}}"), ("Heading1", "{{n}} {{section}}"),
+           ("Heading2", "{{n}} {{subsection}}"), ("Heading3", "{{n}} {{subsubsection}}"), ("Heading1", "{{references}}"),
+           ("Heading1", "{{n:A}} {{appendix}}"), ("Normal", "Sample text after the placeholders is ignored.")]
+
+
+def layout(paragraphs):
+    with tempfile.TemporaryDirectory() as directory:
+        return c.read_template(layout_template(Path(directory) / "t.docx", paragraphs))["layout"]
+
+
+JMIR_LAYOUT = c.read_template(c.HERE / "templates" / "JMIR.docx")["layout"]
+
+
 class SourceTests(unittest.TestCase):
-    def test_bundled_reference_is_blank_and_generic(self):
+    def test_bundled_template_has_layout_and_no_content(self):
         template = c.read_template(c.HERE / "templates" / "JMIR.docx")
         doc = template["doc"]
-        body = doc.find("w:body", c.NS)
-        self.assertEqual([element.tag for element in body], [c.q("p"), c.q("sectPr")])
-        self.assertFalse(doc.findall(".//w:t", c.NS))
+        texts = ["".join(p.xpath(".//w:t/text()", namespaces=c.NS)) for p in doc.findall("w:body/w:p", c.NS)]
+        self.assertEqual([t for t in texts if "{{" not in t], ["Original Paper"])
+        self.assertEqual(set(template["layout"]["roles"]), set(c.ROLES))
         self.assertFalse(doc.findall(".//w:instrText", c.NS))
         self.assertFalse(any("/media/" in name for name in template["parts"]))
         props = c.parse(template["parts"]["docProps/custom.xml"])
@@ -82,13 +116,95 @@ class SourceTests(unittest.TestCase):
     def test_broken_reference(self):
         ast = {"meta": {}, "blocks": [c.header(c.BIB_MARK), {"t": "Para", "c": [{"t": "Link", "c": [["", [], [["reference-type", "ref"]]], [], ["#missing", ""]]}]}]}
         with self.assertRaisesRegex(c.BuildError, "Unresolved cross-reference"):
-            c.transform_ast(ast)
+            c.transform_ast(ast, JMIR_LAYOUT)
 
     def test_appendix_and_bibliography_order(self):
-        ast = {"meta": {}, "blocks": [c.header(c.BIB_MARK), c.header(c.APP_MARK), c.header("Prompt", 1, "app:prompt")]}
-        c.transform_ast(ast)
-        self.assertEqual(c.text(ast["blocks"][0]["c"][2]), "References")
-        self.assertEqual(c.text(ast["blocks"][2]["c"][2]), "Appendix A. Prompt")
+        ast = {"meta": {}, "blocks": [c.header(c.BIB_MARK), c.header(c.APP_MARK), {"t": "Header", "c": [1, ["app:prompt", [], []], [c.string("Prompt")]]}]}
+        placements = c.transform_ast(ast, JMIR_LAYOUT)
+        placed = [c.text(b) for b in ast["blocks"] if b["t"] == "Div" and b["c"][0][0] in placements]
+        self.assertEqual(placed, ["References", "Multimedia Appendix 1. Prompt"])
+        self.assertEqual([spec["role"] for spec in placements.values()], ["references", "appendix"])
+
+    def test_article_layout_levels_numbering_and_appendix(self):
+        link = lambda label: {"t": "Link", "c": [["", [], [["reference-type", "ref"]]], [], ["#" + label, ""]]}
+        starred = {"t": "Header", "c": [1, ["", ["unnumbered"], []], [c.string("Data availability")]]}
+        ast = {"meta": {"title": {"t": "MetaInlines", "c": [c.string("Title")]}, "abstract": {"t": "MetaBlocks", "c": []}},
+               "blocks": [{"t": "Header", "c": [1, ["sec:intro", [], []], [c.string("Introduction")]]},
+                          {"t": "Header", "c": [1, ["sec:methods", [], []], [c.string("Methods")]]},
+                          {"t": "Header", "c": [2, ["sec:sample", [], []], [c.string("Sample")]]},
+                          starred, c.header(c.BIB_MARK), c.header(c.APP_MARK),
+                          {"t": "Header", "c": [1, ["app", [], []], [c.string("Appendix")]]},
+                          {"t": "Header", "c": [2, ["app:ema", [], []], [c.string("Questions")]]},
+                          {"t": "Para", "c": [link("sec:sample"), link("app:ema")]}]}
+        placements = c.transform_ast(ast, layout(ARTICLE))
+        blocks = ast["blocks"]
+        placed = [(placements[b["c"][0][0]]["role"], c.text(b)) for b in blocks if b["t"] == "Div" and b["c"][0][0] in placements]
+        self.assertEqual(placed, [("title", "Title"), ("abstract", "Abstract"), ("section", "1 Introduction"), ("section", "2 Methods"),
+                                  ("subsection", "2.1 Sample"), ("section", "Data availability"), ("references", "References"),
+                                  ("appendix", "A Appendix"), ("subsection", "A.1 Questions")])
+        self.assertNotIn("Original Paper", c.text(blocks))
+        self.assertNotIn("Sample text", c.text(blocks))
+        self.assertEqual(c.text(blocks[-1]), "2.1A.1")
+        targets = [link["c"][2][0] for link in c.nodes(blocks[-1], "Link")]
+        self.assertEqual(targets, ["#" + blocks[4]["c"][0][0], "#" + blocks[-2]["c"][0][0]])
+
+    def test_jmir_template_layout(self):
+        ast = {"meta": {"title": {"t": "MetaInlines", "c": [c.string("Title")]}},
+               "blocks": [{"t": "Header", "c": [1, ["sec:intro", [], []], [c.string("Introduction")]]}, c.header(c.BIB_MARK)]}
+        placements = c.transform_ast(ast, JMIR_LAYOUT)
+        self.assertEqual(ast["blocks"][1]["t"], "RawBlock")
+        self.assertIn("Original Paper", ast["blocks"][1]["c"][1])
+        self.assertEqual(c.text(ast["blocks"][2]), "Introduction")
+        self.assertEqual(placements[ast["blocks"][2]["c"][0][0]]["ppr"].find("w:pStyle", c.NS).get(c.q("val")), "Heading2")
+        ref = {"t": "Para", "c": [{"t": "Link", "c": [["", [], [["reference-type", "ref"]]], [], ["#sec:intro", ""]]}]}
+        ast["blocks"].insert(1, ref)
+        with self.assertRaisesRegex(c.BuildError, "Unresolved cross-reference: sec:intro"):
+            c.transform_ast({"meta": {}, "blocks": [{"t": "Header", "c": [1, ["sec:intro", [], []], [c.string("Intro")]]}, ref, c.header(c.BIB_MARK)]}, JMIR_LAYOUT)
+
+    def test_list_numbering_in_heading_styles_is_switched_off(self):
+        styles = c.parse(b'''<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:style w:styleId="Heading1"><w:pPr><w:numPr><w:numId w:val="4"/></w:numPr></w:pPr></w:style>
+<w:style w:styleId="Heading2"><w:basedOn w:val="Heading1"/></w:style><w:style w:styleId="Title"/></w:styles>''')
+        self.assertEqual(c.numbered_styles(styles), {"Heading1", "Heading2"})
+        ppr = c.parse(b'<w:pPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:pStyle w:val="Heading2"/><w:keepNext/><w:jc w:val="left"/></w:pPr>')
+        doc = c.parse(b'<w:body xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:bookmarkStart w:id="1" w:name="sec"/><w:p><w:pPr><w:pStyle w:val="BodyText"/></w:pPr></w:p><w:bookmarkEnd w:id="1"/></w:body>')
+        c.apply_placements(doc, {"sec": {"ppr": ppr}}, {"parts": {"word/styles.xml": c.xml(styles)}})
+        result = doc.find("w:p/w:pPr", c.NS)
+        self.assertEqual([e.tag.split("}")[1] for e in result], ["pStyle", "keepNext", "numPr", "jc"])
+        self.assertEqual(result.find("w:numPr/w:numId", c.NS).get(c.q("val")), "0")
+
+    def test_template_placeholder_errors(self):
+        for paragraphs, message in (([("Heading1", "{{chapter}}")], "Unknown template placeholder"),
+                                    ([("Heading1", "{{section}}"), ("Heading1", "{{section}}")], "Duplicate"),
+                                    ([("Heading1", "{{n}} {{references}}")], "may appear once"),
+                                    ([("Heading1", "{{section}} {{subsection}}")], "exactly one placeholder"),
+                                    ([("Heading1", "{{section}"), ("Heading1", "{{n:Z}} {{section}}")], "Malformed"),
+                                    ([("Heading1", "{{section}}"), ("Title", "{{title}}")], "must come before"),
+                                    ([("Normal", "No placeholders here")], "no layout placeholders")):
+            with self.subTest(message=message), self.assertRaisesRegex(c.BuildError, message):
+                layout(paragraphs)
+        no_authors = layout([("Title", "{{title}}"), ("Heading1", "{{section}}"), ("Heading1", "{{references}}")])
+        ast = {"meta": {"author": {"t": "MetaList", "c": [{"t": "MetaInlines", "c": [c.string("A")]}]}}, "blocks": [c.header(c.BIB_MARK)]}
+        with self.assertRaisesRegex(c.BuildError, "template has no such placeholder"):
+            c.transform_ast(ast, no_authors)
+        with self.assertRaisesRegex(c.BuildError, "template has no such placeholder"):
+            c.transform_ast({"meta": {}, "blocks": [c.header("Sub", 2), c.header(c.BIB_MARK)]}, no_authors)
+
+    def test_graphics_paths(self):
+        self.assertEqual(c.graphics_paths(r"\graphicspath{{old/}}\graphicspath{ {figures/}{other dir/} }"), ["figures/", "other dir/"])
+        self.assertEqual(c.graphics_paths("no declaration"), [])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "figures").mkdir()
+            (root / "figures" / "plot.png").write_bytes(b"png")
+            ast = {"t": "Image", "c": [["", [], []], [], ["plot.png", ""]]}
+            self.assertEqual(c.collect_assets(ast, root, {}, ["figures/"])["plot.png"], (root / "figures" / "plot.png").resolve())
+
+    def test_in_text_citation_must_have_one_key(self):
+        cite = lambda mode: {"citationId": "a", "citationMode": {"t": mode}, "citationPrefix": [], "citationSuffix": [], "citationNoteNum": 0, "citationHash": 0}
+        c.check_ast({"t": "Cite", "c": [[cite("AuthorInText")], []]})
+        with self.assertRaisesRegex(c.BuildError, "exactly one key"):
+            c.check_ast({"t": "Cite", "c": [[cite("AuthorInText"), cite("AuthorInText")], []]})
 
     def test_unsupported_semantic_command(self):
         with self.assertRaisesRegex(c.BuildError, "Unsupported content"):
@@ -198,11 +314,33 @@ second line
             doc = c.parse(z.read("word/document.xml"))
             visible = "".join(doc.xpath(".//w:t/text()", namespaces=c.NS))
         self.assertIn("100% literal and {braces}", visible)
-        self.assertLess(visible.index("References"), visible.index("Appendix A."))
+        self.assertLess(visible.index("References"), visible.index("Multimedia Appendix 1."))
         self.source.write_text(self.source.read_text().replace("First \\cite{b}.", "First \\cite{a}. New \\cite{c}."))
         report = self.build()
         self.assertEqual(report["validation"]["references"], 3)
         self.assertEqual(report["citations"][-1]["text"], "[3]")
+
+    def test_article_layout_and_in_text_citation_in_word(self):
+        self.source.write_text(self.source.read_text().replace("Repeat \\cite{b}.", "As \\citet{a} showed."))
+        self.args.template = layout_template(self.root / "article.docx", ARTICLE)
+        report = self.build()
+        self.assertEqual(report["validation"]["citation_fields"], 3)
+        with ZipFile(self.output) as z:
+            doc = c.parse(z.read("word/document.xml"))
+        paragraphs = [(p.find("w:pPr/w:pStyle", c.NS), "".join(p.xpath(".//w:t/text()", namespaces=c.NS))) for p in doc.findall("w:body/w:p", c.NS)]
+        styled = [(s.get(c.q("val")) if s is not None else None, t) for s, t in paragraphs]
+        self.assertEqual(styled[0], ("Title", "Test manuscript"))
+        self.assertIn(("Heading1", "1 Introduction"), styled)
+        self.assertIn(("Heading1", "A Prompt"), styled)
+        self.assertNotIn("Original Paper", [t for _, t in styled])
+        self.assertFalse(doc.xpath(".//w:pageBreakBefore", namespaces=c.NS))
+        narrative = report["citations"][-1]
+        self.assertEqual(narrative["keys"], ["a"])
+        sentence = next(t for _, t in styled if "showed" in t)
+        self.assertIn("As Authora " + narrative["text"] + " showed.", sentence)
+        fields = [json.loads(i[i.index("{"):]) for i in doc.xpath(".//w:instrText/text()", namespaces=c.NS) if "ZOTERO_ITEM" in i]
+        self.assertTrue(fields[-1]["citationItems"][0]["suppress-author"])
+        self.assertNotIn("suppress-author", fields[0]["citationItems"][0])
 
     def test_failed_build_preserves_existing_output(self):
         self.output.write_bytes(b"previous successful output")
